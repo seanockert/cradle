@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { slugify } from '../src/core'
 import { TEMPLATE, allTicked, arr, exportMd, exportName, line, missing, parseMd, parseNotes, projectMd, promptMd, repoName, str, summary, ticketMd, toStatus } from '../src/format'
 import { ticketId } from '../src/github'
+import { users } from '../src/secret'
 
 test('ticketId: branch, Linear-style branch, title fallback', () => {
   expect(ticketId('web-12-fix-auth')).toBe('WEB-12')
@@ -150,4 +151,14 @@ test('allTicked: only Done when boxes count, all ticked', () => {
   expect(allTicked(body('- [x] a\n- [ ] b'))).toBe(false)
   expect(allTicked(body('No boxes.'))).toBe(false)
   expect(allTicked('## Done when\n- [x] last section')).toBe(true)
+})
+
+test('users: USERS entries first, then TOKEN with no name; bad entries skipped', () => {
+  expect(users({ TOKEN: 't', USERS: '{"sean":"t","alex":"a","Bad Name":"b","bob":""}' })).toEqual([
+    { name: 'sean', token: 't' },
+    { name: 'alex', token: 'a' },
+    { token: 't' },
+  ])
+  expect(users({ TOKEN: 't', USERS: 'not json' })).toEqual([{ token: 't' }])
+  expect(users({})).toEqual([])
 })

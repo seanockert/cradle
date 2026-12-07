@@ -5,10 +5,10 @@ import { getCookie, setCookie } from 'hono/cookie'
 import { Marked } from 'marked'
 import * as core from './core'
 import { exportMd, exportName, idleDays, insightsMd, promptMd, summary } from './format'
-import { derive, mcpKey, same } from './secret'
+import { derive, findUser, mcpKey, type User } from './secret'
 import LOGO from './logo.svg'
 
-type App = { Bindings: Env }
+type App = { Bindings: Env; Variables: { user: User } }
 
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
@@ -25,13 +25,17 @@ const md = new Marked({
   },
 })
 
-// Login: paste TOKEN once, get a 30-day cookie. Cookie value is derived from TOKEN, so changing TOKEN logs out.
+// Login: paste your token once, get a 30-day cookie. Cookie value is derived from the token, so changing it logs out.
 const COOKIE = 'cradle'
-const session = (env: Env) => derive(env.TOKEN, 'web')
+const session = (token: string) => derive(token, 'web')
 
 const auth: MiddlewareHandler<App> = async (c, next) => {
   if (c.req.path === '/t/login') return next()
-  if (c.env.TOKEN && (await same(getCookie(c, COOKIE), await session(c.env)))) return next()
+  const u = await findUser(c.env, getCookie(c, COOKIE), session)
+  if (u) {
+    c.set('user', u)
+    return next()
+  }
   return c.redirect(`/t/login?next=${encodeURIComponent(c.req.path)}`)
 }
 
@@ -158,9 +162,9 @@ web.get('/login', (c) => c.html(loginPage(safeNext(c.req.query('next')))))
 web.post('/login', async (c) => {
   const form = await c.req.parseBody()
   const next = safeNext(String(form.next ?? ''))
-  const token = String(form.token ?? '')
-  if (!(await same(token, c.env.TOKEN))) return c.html(loginPage(next, 'Wrong token.'), 401)
-  setCookie(c, COOKIE, await session(c.env), {
+  const u = await findUser(c.env, String(form.token ?? ''))
+  if (!u) return c.html(loginPage(next, 'Wrong token.'), 401)
+  setCookie(c, COOKIE, await session(u.token), {
     httpOnly: true,
     secure: new URL(c.req.url).protocol === 'https:',
     sameSite: 'Lax',
@@ -196,13 +200,13 @@ const copyBlock = (text: string) => html`<div class="copy${text.includes('\n') ?
 
 web.get('/connect', async (c) => {
   const origin = new URL(c.req.url).origin
-  const mcpUrl = `${origin}/mcp/${await mcpKey(c.env.TOKEN)}`
+  const mcpUrl = `${origin}/mcp/${await mcpKey(c.var.user.token)}`
   const config = JSON.stringify({ mcpServers: { cradle: { type: 'http', url: mcpUrl } } }, null, 2)
   return c.html(
     page(
       'cradle connect',
       html`${nav()}
-<header class="stack-half"><h1>Connect</h1><p class="ctx">This URL gives full access to your tickets over MCP. Share it only with people you trust.</p></header>
+<header class="stack-half"><h1>Connect</h1><p class="ctx">${c.var.user.name ? html`These are your own URL and token, ${c.var.user.name}. Do not share them.` : 'This URL gives full access to your tickets over MCP. Share it only with people you trust.'}</p></header>
 <section class="stack-half"><h2>Claude Code</h2><p class="ctx">Run in a terminal. Then restart Claude Code sessions.</p>
 ${copyBlock(`claude mcp add --scope user --transport http cradle ${mcpUrl}`)}</section>
 <section class="stack-half"><h2>Claude Desktop and claude.ai</h2><p class="ctx">Settings, Connectors, Add custom connector. Use this URL.</p>
@@ -265,7 +269,7 @@ ${t.body ? html`<div class="body">${raw(await md.parse(t.body))}</div>` : ''}
 ${t.children?.length ? html`<section class="stack-half"><h2>Sub-tickets</h2>${list(t.children)}</section>` : ''}
 ${
   t.notes?.length
-    ? html`<section class="stack-half"><h2>Notes</h2><ul class="notes">${t.notes.map((n: Row) => html`<li><time>${n.ts.slice(0, 16)}</time><div>${n.text}</div></li>`)}</ul></section>`
+    ? html`<section class="stack-half"><h2>Notes</h2><ul class="notes">${t.notes.map((n: Row) => html`<li><time>${n.ts.slice(0, 16)}</time><div>${n.author ? html`<span class="muted">@${n.author}</span> ` : ''}${n.text}</div></li>`)}</ul></section>`
     : ''
 }`,
     ),

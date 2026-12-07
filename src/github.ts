@@ -1,6 +1,6 @@
 // GitHub webhook: link PRs to tickets by branch name. Opened -> doing, merged -> done.
 import * as core from './core'
-import { hex, same, webhookSecret } from './secret'
+import { hex, same, users, webhookSecret } from './secret'
 
 // abc-123-slug or user/abc-123-slug (Linear style)
 const BRANCH = /(?:^|\/)([a-z]{2,5})-(\d+)(?:-|$)/i
@@ -26,10 +26,13 @@ async function validSignature(body: string, header: string | null, token: string
 }
 
 // Returns [status, text]. The text shows in GitHub's delivery log.
+// `cradle gh hook` signs with the secret of the user who ran it, so any user's secret is valid.
 export async function handleGithub(req: Request, env: Env): Promise<[200 | 401, string]> {
   const body = await req.text()
-  if (!env.TOKEN || !(await validSignature(body, req.headers.get('x-hub-signature-256'), env.TOKEN)))
-    return [401, 'bad signature']
+  const sig = req.headers.get('x-hub-signature-256')
+  let ok = false
+  for (const u of users(env)) ok ||= await validSignature(body, sig, u.token)
+  if (!ok) return [401, 'bad signature']
 
   const event = req.headers.get('x-github-event')
   if (event === 'ping') return [200, 'pong']

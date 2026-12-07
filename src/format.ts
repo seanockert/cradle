@@ -80,7 +80,8 @@ export function allTicked(body = '') {
 
 const minute = (ts: string) => ts.slice(0, 16)
 
-const notesMd = (notes: Row[]) => `\n## Notes\n\n${notes.map((n) => `- ${minute(n.ts)} ${n.text.replace(/\n/g, '\n  ')}`).join('\n')}\n`
+const notesMd = (notes: Row[]) =>
+  `\n## Notes\n\n${notes.map((n) => `- ${minute(n.ts)} ${n.author ? `@${n.author} ` : ''}${n.text.replace(/\n/g, '\n  ')}`).join('\n')}\n`
 
 // Frontmatter keys use the MCP `save` names. `cradle edit -e` reads the same keys back.
 export const EDITABLE = ['status', 'labels', 'assignee', 'branch', 'parent', 'blocked_by', 'pr'] as const

@@ -71,7 +71,29 @@ Run `bun run deploy` again after you pull new code.
 
 Set a new token with the same `wrangler secret put` command, or in the Cloudflare dashboard (Worker, Settings, Variables and Secrets).
 A new token changes the MCP URL and logs out the web view.
-Everyone must connect again from `/t/connect`.
+Everyone who uses that token must connect again from `/t/connect`.
+
+### More than one user
+
+For a small team (2-3 people), give each person their own token in the `USERS` secret.
+`USERS` is JSON: `{"name":"token"}`.
+Names are lowercase: `a-z 0-9 _ -`.
+Make each token with `openssl rand -hex 32`.
+
+```sh
+echo '{"sean":"<your TOKEN>","alex":"<new token>"}' | bunx wrangler secret put USERS
+```
+
+- Each person logs in at `/t/login` with their own token and connects from `/t/connect`. Each token has its own MCP URL.
+- Notes and status changes show who made them.
+- Status `doing` assigns the ticket to you. If the ticket is assigned to someone else, the save fails. To take it on purpose, also set `assignee`.
+- `cradle ls -a me` and MCP `list assignee=me` show your tickets.
+- Two saves at the same time do not overwrite each other. Body `edits` apply to the latest body.
+- To remove a person, delete their entry from `USERS`. Other people do not have to connect again.
+
+`TOKEN` still works and has no name.
+Give your existing `TOKEN` a name by adding it to `USERS` (`"sean"` above), so you do not have to connect again.
+Do not give `TOKEN` to other people.
 
 ## Use
 

@@ -12,7 +12,7 @@ Write each ticket so another agent can do and verify the work with no other cont
 - Body: ## Goal (why, 1-3 sentences, linked to the project goal). ## Done when (- [ ] list, each item testable). ## Verify (commands or steps that prove each item). Add ## Context (files, links, limits) only if needed.
 - Short sentences, one instruction each, no filler (ASD-STE100 style).
 - One type label: bug, feature, improvement or chore.
-To work on a ticket: get it, check it against the latest main, fix stale facts (save with edits), check out its branch (create it if missing), save status doing. Use note for progress and decisions.
+To work on a ticket: get it, check it against the latest main, fix stale facts (save with edits), check out its branch (create it if missing), save status doing. This assigns it to you. If it is assigned to someone else, the save fails: pick another ticket. Use note for progress and decisions.
 Before you open a PR: run Verify and tick each Done when item (save with edits). If an item fails, fix it or add a note. Do not skip it. After opening a PR, save pr=<url>. Merging the PR sets status done if the repo has the cradle webhook. With no PR (work on main or deployed), save status done yourself. Before you end a turn, close your finished doing tickets.
 If cradle gets in your way (unclear rule, missing feature, error you work around), send feedback.
 Use edits, not a full body, to change part of a body.
@@ -65,7 +65,8 @@ const run =
     }
   }
 
-function server(db: D1Database, origin: string, log: Log) {
+// user: the caller's name. Unset for TOKEN.
+function server(db: D1Database, origin: string, log: Log, user?: string) {
   const s = new McpServer({ name: 'cradle', version: '1.0.0' }, { instructions: instructions(origin) })
 
   s.registerTool(
@@ -75,7 +76,7 @@ function server(db: D1Database, origin: string, log: Log) {
       inputSchema: {
         project: z.string().optional(),
         status: z.array(Status).optional(),
-        assignee: z.string().optional(),
+        assignee: z.string().optional().describe('me: you'),
         parent: Id.optional(),
         label: z.string().optional(),
         q: z.string().optional().describe('text in title or body'),
@@ -87,7 +88,7 @@ function server(db: D1Database, origin: string, log: Log) {
     run(log, 'list', async (a) => {
       // Fetch one extra row to tell the agent when the list is cut off
       const limit = Math.min(a.limit ?? 50, 499)
-      const rows = await core.listTickets(db, { ...a, limit: limit + 1 })
+      const rows = await core.listTickets(db, { ...a, limit: limit + 1 }, user)
       const more = rows.length > limit ? `\n(more: narrow the filter or raise limit)` : ''
       return lines(rows.slice(0, limit)) + more
     }),
@@ -111,7 +112,7 @@ function server(db: D1Database, origin: string, log: Log) {
       inputSchema: { items: z.array(SaveItem).min(1) },
     },
     run(log, 'save', async (a) => {
-      const ids = await core.saveTickets(db, a.items)
+      const ids = await core.saveTickets(db, a.items, user)
       // Warn, do not block: new tickets should follow the body standard
       const warn = ids.flatMap((id, i) => {
         const gaps = a.items[i].id ? [] : missing(a.items[i].body)
@@ -158,9 +159,9 @@ function server(db: D1Database, origin: string, log: Log) {
   return s
 }
 
-export async function handleMcp(req: Request, db: D1Database, waitUntil: (p: Promise<unknown>) => void) {
+export async function handleMcp(req: Request, db: D1Database, waitUntil: (p: Promise<unknown>) => void, user?: string) {
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-  const log: Log = (e) => waitUntil(core.logEvent(db, e))
-  await server(db, new URL(req.url).origin, log).connect(transport)
+  const log: Log = (e) => waitUntil(core.logEvent(db, { ...e, author: user }))
+  await server(db, new URL(req.url).origin, log, user).connect(transport)
   return transport.handleRequest(req)
 }

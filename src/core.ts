@@ -177,8 +177,13 @@ export async function saveProject(db: D1Database, input: unknown) {
   return p.key
 }
 
-export async function listTickets(db: D1Database, input: ListOpts) {
+// user: the caller, for assignee=me
+export async function listTickets(db: D1Database, input: ListOpts, user?: string) {
   const o = ListInput.parse(input)
+  if (o.assignee === 'me') {
+    if (!user) throw new HttpError(400, 'assignee=me needs a user token (USERS)')
+    o.assignee = user
+  }
   const where: string[] = []
   const args: unknown[] = []
   if (o.project) where.push('t.project = ?'), args.push(o.project)
@@ -214,11 +219,11 @@ export async function getTicket(db: D1Database, rawId: string, opts: { notes?: b
     db.prepare('SELECT blocked_by FROM deps WHERE ticket = ?').bind(id),
     db.prepare(`SELECT id, status, title FROM tickets WHERE parent = ? ORDER BY status IN ${CLOSED}, num`).bind(id),
   ]
-  if (opts.notes) stmts.push(db.prepare('SELECT ts, text FROM notes WHERE ticket = ? ORDER BY id').bind(id))
+  if (opts.notes) stmts.push(db.prepare('SELECT ts, author, text FROM notes WHERE ticket = ? ORDER BY id').bind(id))
   const [t, deps, kids, notes] = await db.batch<Record<string, unknown>>(stmts)
   const ticket = t.results[0]
   if (!ticket) throw new HttpError(404, `${id} not found`)
-  const { project, num, ...rest } = ticket // both are in the id
+  const { project, num, rev, ...rest } = ticket // project and num are in the id
   return compact({
     ...rest,
     labels: split(rest.labels),
@@ -228,13 +233,13 @@ export async function getTicket(db: D1Database, rawId: string, opts: { notes?: b
   })
 }
 
-// Create (no id) or update (id) for each item. Not atomic across items.
-export async function saveTickets(db: D1Database, items: unknown[]) {
+// Create (no id) or update (id) for each item. Not atomic across items. user: the caller, for notes and claims.
+export async function saveTickets(db: D1Database, items: unknown[], user?: string) {
   const ids: string[] = []
   for (const [i, item] of items.entries()) {
     try {
       const hasId = typeof item === 'object' && item !== null && 'id' in item
-      ids.push(hasId ? await updateTicket(db, item) : await createTicket(db, item))
+      ids.push(hasId ? await updateTicket(db, item, user) : await createTicket(db, item, user))
     } catch (e) {
       if (items.length === 1) throw e
       throw new HttpError(400, `item ${i} failed: ${errorInfo(e).error}. saved: ${ids.join(', ') || 'none'}`)
@@ -243,8 +248,9 @@ export async function saveTickets(db: D1Database, items: unknown[]) {
   return ids
 }
 
-async function createTicket(db: D1Database, input: unknown) {
+async function createTicket(db: D1Database, input: unknown, user?: string) {
   const t = CreateInput.parse(input)
+  const assignee = t.assignee ?? (t.status === 'doing' ? user : undefined)
   const slug = slugify(t.title)
   // One transaction: seq bump, insert, deps, note. Numbers never repeat.
   const [, ins] = await db.batch<{ id: string }>([
@@ -256,33 +262,52 @@ async function createTicket(db: D1Database, input: unknown) {
         FROM projects WHERE key = ? RETURNING id`,
       )
       .bind(
-        t.title, t.status, t.assignee ?? null, t.branch ?? null, slug ? `-${slug}` : '',
+        t.title, t.status, assignee ?? null, t.branch ?? null, slug ? `-${slug}` : '',
         t.parent ?? null, t.pr ?? null, t.body, joinList(t.labels), t.project,
       ),
     ...t.blocked_by.map((b) => depStmt(db, NEW, t.project, b)),
-    ...t.notes.map((n) => noteStmt(db, NEW, t.project, n.text, n.ts)),
-    ...(t.note ? [noteStmt(db, NEW, t.project, t.note)] : []),
+    ...t.notes.map((n) => noteStmt(db, NEW, t.project, n.text, user, n.ts)),
+    ...(t.note ? [noteStmt(db, NEW, t.project, t.note, user)] : []),
   ])
   const id = ins.results[0]?.id
   if (!id) throw new HttpError(404, `project ${t.project} not found`)
   return id
 }
 
-async function updateTicket(db: D1Database, input: unknown) {
+async function updateTicket(db: D1Database, input: unknown, user?: string) {
   const u = UpdateInput.parse(input)
   if (u.parent === u.id || u.blocked_by?.includes(u.id)) throw new HttpError(400, `${u.id} cannot depend on itself`)
+  // A stale write fails as a whole (rev trigger). Read the row again and apply the save again.
+  for (let tries = 1; ; tries++) {
+    try {
+      return await writeTicket(db, u, user)
+    } catch (e) {
+      if (!(e as Error)?.message?.includes('stale rev')) throw e
+      if (tries === 5) throw new HttpError(409, `${u.id} changed during the save. Try again`)
+    }
+  }
+}
 
-  let body = u.body
-  if (u.edits) {
-    const cur = await db.prepare('SELECT body FROM tickets WHERE id = ?').bind(u.id).first<{ body: string }>()
-    if (!cur) throw new HttpError(404, `${u.id} not found`)
-    body = applyEdits(body ?? cur.body, u.edits)
+async function writeTicket(db: D1Database, u: z.infer<typeof UpdateInput>, user?: string) {
+  const cur = await db
+    .prepare('SELECT rev, assignee, body FROM tickets WHERE id = ?')
+    .bind(u.id)
+    .first<{ rev: number; assignee: string | null; body: string }>()
+  if (!cur) throw new HttpError(404, `${u.id} not found`)
+  const body = u.edits ? applyEdits(u.body ?? cur.body, u.edits) : u.body
+
+  // Claim: doing assigns the caller. Another user's ticket needs an explicit assignee.
+  let assignee = u.assignee
+  if (u.status === 'doing' && assignee === undefined && user) {
+    if (cur.assignee && cur.assignee !== user)
+      throw new HttpError(409, `${u.id} is assigned to ${cur.assignee}. Pick another ticket, or save assignee=${user} to take it`)
+    assignee = user
   }
 
-  const sets = ["updated = datetime('now')"]
-  const args: unknown[] = []
+  const sets = ["updated = datetime('now')", 'rev = ?']
+  const args: unknown[] = [cur.rev + 1]
   const fields = {
-    title: u.title, status: u.status, assignee: u.assignee, parent: u.parent, pr: u.pr, branch: u.branch, body,
+    title: u.title, status: u.status, assignee, parent: u.parent, pr: u.pr, branch: u.branch, body,
     labels: u.labels && joinList(u.labels),
   }
   for (const [k, v] of Object.entries(fields)) {
@@ -291,12 +316,12 @@ async function updateTicket(db: D1Database, input: unknown) {
 
   const update = db.prepare(`UPDATE tickets SET ${sets.join(', ')} WHERE id = ? RETURNING id`).bind(...args, u.id)
   // Status log goes first, to read the old status
-  const stmts = [...(u.status ? [statusStmt(db, '?', 'save').bind(u.status, u.id)] : []), update]
+  const stmts = [...(u.status ? [statusStmt(db, '?', 'save').bind(user ?? null, u.status, u.id)] : []), update]
   if (u.blocked_by) {
     stmts.push(db.prepare('DELETE FROM deps WHERE ticket = ?').bind(u.id))
     stmts.push(...u.blocked_by.map((b) => depStmt(db, OLD, u.id, b)))
   }
-  if (u.note) stmts.push(noteStmt(db, OLD, u.id, u.note))
+  if (u.note) stmts.push(noteStmt(db, OLD, u.id, u.note, user))
 
   const res = await db.batch(stmts)
   if (!res[stmts.indexOf(update)].results.length) throw new HttpError(404, `${u.id} not found`)
@@ -307,10 +332,10 @@ async function updateTicket(db: D1Database, input: unknown) {
 export async function linkPr(db: D1Database, id: string, url: string, merged: boolean) {
   const next = `CASE WHEN ? THEN 'done' WHEN status IN ('backlog', 'todo') THEN 'doing' ELSE status END`
   const stmts = [
-    statusStmt(db, next, merged ? 'merge' : 'pr').bind(merged ? 1 : 0, id),
+    statusStmt(db, next, merged ? 'merge' : 'pr').bind(null, merged ? 1 : 0, id),
     db
       .prepare(
-        `UPDATE tickets SET pr = ?, updated = datetime('now'),
+        `UPDATE tickets SET pr = ?, updated = datetime('now'), rev = rev + 1,
           status = ${next}
         WHERE id = ? RETURNING status`,
       )
@@ -329,17 +354,17 @@ export async function purgeCancelled(db: D1Database, days = 30) {
   const res = await db.batch<{ id: string }>([
     db.prepare(`DELETE FROM notes WHERE ticket IN (${old})`).bind(age),
     db.prepare(`DELETE FROM deps WHERE ticket IN (${old}) OR blocked_by IN (${old})`).bind(age, age),
-    db.prepare(`UPDATE tickets SET parent = NULL WHERE parent IN (${old})`).bind(age),
+    db.prepare(`UPDATE tickets SET parent = NULL, rev = rev + 1 WHERE parent IN (${old})`).bind(age),
     db.prepare(`DELETE FROM tickets WHERE id IN (${old}) RETURNING id`).bind(age),
   ])
   return res[3].results.map((r) => r.id)
 }
 
-// `next`: SQL for the new status. Bind its args, then the id. No row if unchanged.
+// `next`: SQL for the new status. Bind the author, the args of `next`, then the id. No row if unchanged.
 const statusStmt = (db: D1Database, next: string, by: 'save' | 'pr' | 'merge') =>
   db.prepare(
-    `INSERT INTO events (source, tool, ticket, detail)
-    SELECT 'status', '${by}', id, status || '>' || new FROM (SELECT id, status, ${next} AS new FROM tickets WHERE id = ?)
+    `INSERT INTO events (source, tool, ticket, detail, author)
+    SELECT 'status', '${by}', id, status || '>' || new, ? FROM (SELECT id, status, ${next} AS new FROM tickets WHERE id = ?)
     WHERE status != new`,
   )
 
@@ -352,12 +377,12 @@ export async function readyToClose(db: D1Database, ids: string[]) {
   return results.filter((r) => allTicked(r.body)).map((r) => r.id)
 }
 
-export type Event = { source: string; tool: string; ticket?: string; ok?: boolean; detail?: string }
+export type Event = { source: string; tool: string; ticket?: string; ok?: boolean; detail?: string; author?: string }
 
 export const logEvent = (db: D1Database, e: Event) =>
   db
-    .prepare('INSERT INTO events (source, tool, ticket, ok, detail) VALUES (?, ?, ?, ?, ?)')
-    .bind(e.source, e.tool, e.ticket || null, e.ok === false ? 0 : 1, e.detail?.slice(0, 500) || null)
+    .prepare('INSERT INTO events (source, tool, ticket, ok, detail, author) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(e.source, e.tool, e.ticket || null, e.ok === false ? 0 : 1, e.detail?.slice(0, 500) || null, e.author ?? null)
     .run()
 
 export async function insights(db: D1Database, days = 14) {
@@ -395,10 +420,10 @@ const depStmt = (db: D1Database, from: string, ref: string, b: string) =>
   db.prepare(`INSERT OR IGNORE INTO deps (ticket, blocked_by) ${from}`).bind(b, ref)
 
 // ts: YYYY-MM-DD HH:MM[:SS]. Default now.
-const noteStmt = (db: D1Database, from: string, ref: string, text: string, ts?: string) =>
+const noteStmt = (db: D1Database, from: string, ref: string, text: string, author?: string, ts?: string) =>
   db
-    .prepare(`INSERT INTO notes (ticket, text, ts) SELECT *, COALESCE(datetime(?), datetime('now')) FROM (${from})`)
-    .bind(ts ?? null, text, ref)
+    .prepare(`INSERT INTO notes (ticket, text, ts, author) SELECT *, COALESCE(datetime(?), datetime('now')), ? FROM (${from})`)
+    .bind(ts ?? null, author ?? null, text, ref)
 
 // Each `old` must match exactly once
 function applyEdits(body: string, edits: { old: string; new: string }[]) {

@@ -1,6 +1,6 @@
 # Cradle
 
-Headless ticket tracker for AI agents. Hono on Cloudflare Workers, D1 storage. Access through MCP, CLI and REST. Single user in v1.
+Headless ticket tracker for AI agents. Hono on Cloudflare Workers, D1 storage. Access through MCP, CLI and REST. One user, or a small team (2-3 people) with one token each.
 
 ## Goals
 
@@ -11,7 +11,7 @@ Headless ticket tracker for AI agents. Hono on Cloudflare Workers, D1 storage. A
 
 ## Not in v1
 
-Paid Cloudflare plans (free tier only), images and attachments (no R2), priority, sort order, custom statuses, more than one user, a full UI.
+Paid Cloudflare plans (free tier only), images and attachments (no R2), priority, sort order, custom statuses, roles or per-project access, a full UI.
 
 ## Layout
 
@@ -37,9 +37,9 @@ REST and MCP call the same `core` functions. They cannot drift.
 ```sql
 projects(key PK, name, description, repos, seq)  -- key: 2-5 uppercase letters, e.g. ABC. description: markdown goal + context
 tickets(id PK, project, num, title, status, assignee, branch, parent, pr,
-        body, labels, created, updated)          -- id: ABC-123
+        body, labels, created, updated, rev)     -- id: ABC-123. rev: row version
 deps(ticket, blocked_by)
-notes(id, ticket, ts, text)                      -- append-only
+notes(id, ticket, ts, author, text)              -- append-only. author: user name, NULL for TOKEN
 ```
 
 - Project context: `description` holds the goal and context as markdown. Lists show its first non-heading line; getting one project shows all of it plus ticket counts. Save creates (needs name) or updates; `edits` change part of it.
@@ -50,7 +50,8 @@ notes(id, ticket, ts, text)                      -- append-only
 - Labels: one comma-joined column (`bug,ui`), lowercase, max 10, each `[a-z0-9][\w.:/-]` up to 60 chars. Save replaces the list. Filter with `instr`, no index (personal scale). Usual set: `bug`, `feature`, `improvement`, `chore`. The project owns the repos, so tickets have no repo label.
 - `parent` gives sub-tickets. `deps` gives blocked-by. The software shows both but does not apply rules to them.
 - Search: `LIKE` on title + body. Fast enough at personal scale. No FTS5.
-- Edits: last write wins (v1).
+- Edits: each update reads the row, then writes `rev = rev + 1`. A trigger aborts the batch if `rev` changed in between, and the save reads the row again and tries again (max 5 times). So two saves at the same time do not overwrite each other, and body `edits` apply to the latest body. Every `UPDATE tickets` must set `rev = rev + 1`.
+- Claim: status `doing` with no `assignee` assigns the caller. If another user has the ticket, the save fails with 409. An explicit `assignee` takes it.
 - Cleanup: a daily cron (03:00 UTC) deletes cancelled tickets not updated for 30 days, with their notes and deps. Sub-tickets lose the parent. Done tickets stay. Numbers are not used again.
 
 ## Auth
@@ -58,7 +59,8 @@ notes(id, ticket, ts, text)                      -- append-only
 - v1: one bearer token, kept as a Worker secret. The CLI reads it from `~/.config/cradle/config.json`.
 - `/t`: paste TOKEN at `/t/login` once. Sets an HttpOnly cookie (30 days, path `/t`) whose value is derived from TOKEN. Changing TOKEN logs out. No Cloudflare Access, so no Zero Trust plan.
 - `/gh`: GitHub HMAC signature. Secret derived from `TOKEN`.
-- Later: `users` table, one token per user. `assignee` is already a handle.
+- Users: optional `USERS` secret, JSON `{"name":"token"}`. Every token works on REST, MCP (own URL key), `/t` (own cookie) and the webhook signature. The caller's name goes on notes, status events and MCP call logs, and resolves `assignee=me`. `TOKEN` has no name; a `USERS` entry with the same value names it. To remove a user, delete the entry.
+- Later, if the team grows: `users` table and admin commands.
 
 ## MCP (done)
 

@@ -1,9 +1,8 @@
 import { Hono, type Context, type MiddlewareHandler } from 'hono'
-import { bearerAuth } from 'hono/bearer-auth'
 import { HTTPException } from 'hono/http-exception'
 import * as core from './core'
 import { handleGithub } from './github'
-import { mcpKey, same } from './secret'
+import { findUser, mcpKey } from './secret'
 import { handleMcp } from './mcp'
 import { home, web } from './web'
 
@@ -17,9 +16,17 @@ app.onError((err, c) => {
 
 app.get('/', (c) => c.html(home()))
 
-const api = new Hono<{ Bindings: Env }>()
+// user: the caller's name. Unset for TOKEN.
+type App = { Bindings: Env; Variables: { user?: string } }
 
-api.use(bearerAuth({ verifyToken: (token, c) => same(token, (c.env as Env).TOKEN) }))
+const api = new Hono<App>()
+
+api.use(async (c, next) => {
+  const u = await findUser(c.env, c.req.header('authorization')?.match(/^Bearer (.+)$/i)?.[1])
+  if (!u) return c.json({ error: 'bad or missing token' }, 401, { 'www-authenticate': 'Bearer' })
+  c.set('user', u.name)
+  return next()
+})
 
 api.get('/projects', async (c) => c.json(await core.listProjects(c.env.DB)))
 
@@ -34,7 +41,7 @@ api.patch('/projects/:key', async (c) =>
   c.json({ key: await core.saveProject(c.env.DB, { ...(await c.req.json()), key: c.req.param('key') }) }),
 )
 
-// ?project=ABC&status=todo,doing&assignee=sean&parent=ABC-1&label=bug&q=text&all=1&limit=50
+// ?project=ABC&status=todo,doing&assignee=sean|me&parent=ABC-1&label=bug&q=text&all=1&limit=50
 api.get('/tickets', async (c) => {
   const q = c.req.query()
   const tickets = await core.listTickets(c.env.DB, {
@@ -46,7 +53,7 @@ api.get('/tickets', async (c) => {
     q: q.q,
     all: q.all === '1',
     limit: q.limit ? Number(q.limit) : undefined,
-  })
+  }, c.var.user)
   return c.json(tickets)
 })
 
@@ -57,12 +64,12 @@ api.get('/tickets/:id', async (c) =>
 // One ticket or an array. Items with `id` update, items without create.
 api.post('/tickets', async (c) => {
   const body = await c.req.json()
-  return c.json({ ids: await core.saveTickets(c.env.DB, Array.isArray(body) ? body : [body]) })
+  return c.json({ ids: await core.saveTickets(c.env.DB, Array.isArray(body) ? body : [body], c.var.user) })
 })
 
 api.patch('/tickets/:id', async (c) => {
   const body = await c.req.json()
-  return c.json({ ids: await core.saveTickets(c.env.DB, [{ ...body, id: c.req.param('id') }]) })
+  return c.json({ ids: await core.saveTickets(c.env.DB, [{ ...body, id: c.req.param('id') }], c.var.user) })
 })
 
 api.get('/insights', async (c) => c.json(await core.insights(c.env.DB, Number(c.req.query('days')) || undefined)))
@@ -70,26 +77,28 @@ api.get('/insights', async (c) => c.json(await core.insights(c.env.DB, Number(c.
 api.post('/feedback', async (c) => {
   const { text, id } = await c.req.json<{ text?: string; id?: string }>()
   if (!text?.trim()) return c.json({ error: 'text is required' }, 400)
-  await core.logEvent(c.env.DB, { source: 'api', tool: 'feedback', ticket: id, detail: text.trim() })
+  await core.logEvent(c.env.DB, { source: 'api', tool: 'feedback', ticket: id, detail: text.trim(), author: c.var.user })
   return c.json({ ok: true })
 })
 
 app.route('/api', api)
 
-// MCP auth: key in URL (/mcp/<key>) or bearer header (/mcp).
+// MCP auth: key in URL (/mcp/<key>) or bearer header (/mcp). Each user has their own key.
 // Fail with 403, not 401: a 401 makes MCP clients start an OAuth flow, which cradle does not have.
-const mcpAuth: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
-  const want = c.env.TOKEN
+const mcpAuth: MiddlewareHandler<App> = async (c, next) => {
   const key = c.req.param('key')
-  const ok = key
-    ? want && (await same(key, await mcpKey(want)))
-    : await same(c.req.header('authorization')?.match(/^Bearer (.+)$/i)?.[1], want)
-  if (ok) return next()
+  const u = key
+    ? await findUser(c.env, key, mcpKey)
+    : await findUser(c.env, c.req.header('authorization')?.match(/^Bearer (.+)$/i)?.[1])
+  if (u) {
+    c.set('user', u.name)
+    return next()
+  }
   const message = `cradle: bad or missing key. Get the MCP URL at ${new URL(c.req.url).origin}/t/connect`
   return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message } }, 403)
 }
 
-const mcp = (c: Context<{ Bindings: Env }>) => handleMcp(c.req.raw, c.env.DB, (p) => c.executionCtx.waitUntil(p))
+const mcp = (c: Context<App>) => handleMcp(c.req.raw, c.env.DB, (p) => c.executionCtx.waitUntil(p), c.var.user)
 app.all('/mcp', mcpAuth, mcp)
 app.all('/mcp/:key', mcpAuth, mcp)
 
