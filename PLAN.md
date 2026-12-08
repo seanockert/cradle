@@ -19,7 +19,8 @@ One package, no monorepo.
 
 ```
 src/core.ts    ticket operations + zod schemas (one source of truth)
-src/index.ts   Hono: /api (REST), /mcp, /t/:id (view), /gh (webhook)
+src/index.ts   Hono app: /api (REST), /mcp, /t/:id (view), /gh (webhook)
+src/worker.ts  Worker entry: the app + daily cron
 src/format.ts  compact text (CLI + MCP), Backlog.md export + parse
 src/mcp.ts     MCP server, 4 tools
 src/github.ts  PR webhook

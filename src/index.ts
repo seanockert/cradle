@@ -38,7 +38,7 @@ api.get('/projects/:key', async (c) => c.json(await core.getProject(c.env.DB, c.
 api.post('/projects', async (c) => c.json({ key: await core.saveProject(c.env.DB, await c.req.json()) }))
 
 api.patch('/projects/:key', async (c) =>
-  c.json({ key: await core.saveProject(c.env.DB, { ...(await c.req.json()), key: c.req.param('key') }) }),
+  c.json({ key: await core.saveProject(c.env.DB, { ...(await c.req.json<object>()), key: c.req.param('key') }) }),
 )
 
 // ?project=ABC&status=todo,doing&assignee=sean|me&parent=ABC-1&label=bug&q=text&all=1&limit=50
@@ -68,7 +68,7 @@ api.post('/tickets', async (c) => {
 })
 
 api.patch('/tickets/:id', async (c) => {
-  const body = await c.req.json()
+  const body = await c.req.json<object>()
   return c.json({ ids: await core.saveTickets(c.env.DB, [{ ...body, id: c.req.param('id') }], c.var.user) })
 })
 
@@ -110,12 +110,5 @@ app.post('/gh', async (c) => {
   return c.text(text, status)
 })
 
-export default {
-  fetch: app.fetch,
-  // Daily cron (wrangler.jsonc)
-  async scheduled(_ctrl, env) {
-    const ids = await core.purgeCancelled(env.DB)
-    if (ids.length) console.log(`purged cancelled: ${ids.join(', ')}`)
-    await core.purgeEvents(env.DB)
-  },
-} satisfies ExportedHandler<Env>
+// Default export is the app, so Hono CLI can load it. The Worker entry is worker.ts.
+export default app

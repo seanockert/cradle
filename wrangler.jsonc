@@ -1,11 +1,10 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "cradle",
-  "main": "src/index.ts",
+  "main": "src/worker.ts",
   "compatibility_date": "2026-11-01",
   "observability": { "enabled": true },
   "triggers": { "crons": ["0 3 * * *"] },
-  "rules": [{ "type": "Text", "globs": ["**/*.svg"] }],
   "d1_databases": [
     {
       "binding": "DB",

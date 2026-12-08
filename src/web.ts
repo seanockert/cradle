@@ -6,7 +6,7 @@ import { Marked } from 'marked'
 import * as core from './core'
 import { exportMd, exportName, idleDays, insightsMd, promptMd, summary } from './format'
 import { derive, findUser, mcpKey, type User } from './secret'
-import LOGO from './logo.svg'
+import { LOGO } from './logo'
 
 type App = { Bindings: Env; Variables: { user: User } }
 
